@@ -1,0 +1,10 @@
+/// `blood-argon2`: command-line tool for PHC-encoded Argon2 password hashes.
+Package {
+    name: "blood_argon2_cli"
+    version: "0.1.0"
+    entry: "blood_argon2_cli.main"
+    deps: [
+        Dep { name: "blood_argon2", caps: [] }
+    ]
+    caps: [.Env, .Stdio, .Random]
+}

@@ -1,0 +1,233 @@
+/// PHC string encoding and verification for Argon2 password hashes.
+///
+/// Reads and writes the string form used by the reference `argon2` tool, PHP's `password_hash`,
+/// and Bun's `Bun.password`:
+/// `$argon2id$v=19$m=65536,t=2,p=1$<salt>$<tag>`, with unpadded standard base64 for the salt
+/// and tag. Hashing, base64, and constant-time comparison come from `std.crypto` and `std.enc`.
+///
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+namespace blood_argon2;
+
+/// Maximum encoded string length accepted by [[argon2_verify_encoded]], bounding parse work.
+pub const MAX_ENCODED_LEN: u64 = 256u64
+
+/// Recommended salt length in bytes for new password hashes (128 bits).
+pub const SALT_LEN: u64 = 16u64
+
+/// Upper bounds applied to parameters read from a stored PHC string before hashing.
+///
+/// Defaults accept common password hashes (`m <= 256 MiB`, `t <= 16`, `p <= 64`). A caller
+/// wanting to accept RFC 9106's 2 GiB option raises `max_mem_kib` explicitly.
+@derive(std.Eq, std.Show, Copy)
+pub struct Limits {
+    /// Maximum `m` (memory in KiB) a stored string may request.
+    pub max_mem_kib: u32 = 262_144u32
+    /// Maximum `t` (passes over memory) a stored string may request.
+    pub max_iterations: u32 = 16u32
+    /// Maximum `p` (lanes) a stored string may request.
+    pub max_parallelism: u32 = 64u32
+}
+
+/// Failure from encoding or checking an encoded Argon2 hash.
+///
+/// [[argon2_verify_encoded]] fails with one of these only when the stored string is unusable or
+/// exceeds its limits; a well-formed string whose password does not match returns `false`.
+@derive(std.Eq, std.Show, Copy)
+pub enum EncodedError {
+    /// The string is not `$<algorithm>$<version>$m=<u32>,t=<u32>,p=<u32>$<salt>$<tag>` with
+    /// canonical unpadded base64 salt and tag.
+    Malformed,
+    /// The algorithm identifier is not `argon2id`, `argon2i`, or `argon2d`.
+    UnsupportedVariant,
+    /// The version field is not `v=19` (RFC 9106 version `0x13`).
+    UnsupportedVersion,
+    /// The stored string is longer than [[MAX_ENCODED_LEN]].
+    TooLong,
+    /// `m` exceeds [[Limits.max_mem_kib]].
+    MemoryLimitExceeded,
+    /// `t` exceeds [[Limits.max_iterations]].
+    IterationsLimitExceeded,
+    /// `p` exceeds [[Limits.max_parallelism]].
+    ParallelismLimitExceeded,
+    /// Argon2 rejected the parameters or input/output lengths.
+    Argon2 { fault: std.crypto.Argon2Error },
+}
+
+/// The PHC algorithm identifier for `variant`.
+priv fn variant_name(variant: std.crypto.Argon2Variant) -> str {
+    match variant {
+        std.crypto.Argon2Variant.Argon2id => "argon2id"
+        std.crypto.Argon2Variant.Argon2i => "argon2i"
+        std.crypto.Argon2Variant.Argon2d => "argon2d"
+    }
+}
+
+/// Parses the PHC algorithm identifier `text` into its Argon2 variant.
+priv fn parse_variant(text: str) -> std.crypto.Argon2Variant fails { EncodedError } {
+    if text == "argon2id" { return std.crypto.Argon2Variant.Argon2id }
+    if text == "argon2i" { return std.crypto.Argon2Variant.Argon2i }
+    if text == "argon2d" { return std.crypto.Argon2Variant.Argon2d }
+    if text.starts_with("argon2") { fail EncodedError.UnsupportedVariant }
+    fail EncodedError.Malformed
+}
+
+/// Accepts only the RFC 9106 version `0x13`, written `v=19` in PHC strings.
+priv fn parse_version(text: str) fails { EncodedError } {
+    if text == "v=19" { return }
+    if text.starts_with("v=") { fail EncodedError.UnsupportedVersion }
+    fail EncodedError.Malformed
+}
+
+/// Strict decimal `u32`: one or more ASCII digits, no sign, no trailing bytes, no overflow.
+priv fn parse_u32_dec(text: str) -> Option<u32> {
+    if text.is_empty() { return .None }
+    let v: u64 = 0u64
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        v = v * 10u64 + (b - 48u8).to_u64()
+        if v > std.u32.MAX.to_u64() { return .None }
+    }
+    .Some(v.to_u32())
+}
+
+/// Cost triple `(mem_kib, iterations, parallelism)` parsed from `m=...,t=...,p=...`.
+@derive(Copy)
+priv struct Costs {
+    mem_kib: u32,
+    iterations: u32,
+    parallelism: u32,
+}
+
+/// Parses comma-separated `m`, `t`, and `p` keys in any order; each must appear exactly once.
+priv fn parse_costs(text: str) -> Costs fails { EncodedError } {
+    let mem: Option<u32> = .None
+    let iters: Option<u32> = .None
+    let lanes: Option<u32> = .None
+    for item in text.split(",") {
+        let kv: Vec<str> = item.split("=")
+        if kv.len() != 2u64 { fail EncodedError.Malformed }
+        let key: str = kv[0]
+        let value: Option<u32> = parse_u32_dec(kv[1])
+        if value.is_none() { fail EncodedError.Malformed }
+        let n: u32 = value ?? 0u32
+        if key == "m" {
+            if mem.is_some() { fail EncodedError.Malformed }
+            mem = .Some(n)
+        } else if key == "t" {
+            if iters.is_some() { fail EncodedError.Malformed }
+            iters = .Some(n)
+        } else if key == "p" {
+            if lanes.is_some() { fail EncodedError.Malformed }
+            lanes = .Some(n)
+        } else {
+            fail EncodedError.Malformed
+        }
+    }
+    let .Some(mem_kib) = mem else { fail EncodedError.Malformed }
+    let .Some(iterations) = iters else { fail EncodedError.Malformed }
+    let .Some(parallelism) = lanes else { fail EncodedError.Malformed }
+    Costs { mem_kib, iterations, parallelism }
+}
+
+/// Decoded pieces of a validated PHC string.
+priv struct Parsed {
+    params: std.crypto.Argon2Params,
+    salt: Vec<u8>,
+    tag: Vec<u8>,
+}
+
+/// Decodes and validates `stored` against the PHC grammar and `std.crypto` length minimums.
+priv fn parse_phc(stored: str) -> Parsed fails { EncodedError } {
+    if stored.len() > MAX_ENCODED_LEN { fail EncodedError.TooLong }
+    let fields: Vec<str> = stored.split("$")
+    if fields.len() != 6u64 { fail EncodedError.Malformed }
+    if fields[0].len() != 0u64 { fail EncodedError.Malformed }
+    let variant: std.crypto.Argon2Variant = parse_variant(fields[1])?
+    parse_version(fields[2])?
+    let costs: Costs = parse_costs(fields[3])?
+    let salt: Vec<u8> = std.enc.base64_decode_vec(fields[4], .StandardNoPad) catch {
+        std.Malformed { .. } => fail EncodedError.Malformed,
+    }
+    let tag: Vec<u8> = std.enc.base64_decode_vec(fields[5], .StandardNoPad) catch {
+        std.Malformed { .. } => fail EncodedError.Malformed,
+    }
+    if salt.len() < std.crypto.ARGON2_MIN_SALT_LEN { fail EncodedError.Argon2 { fault: std.crypto.Argon2Error.SaltTooShort } }
+    if tag.len() < std.crypto.ARGON2_MIN_TAG_LEN { fail EncodedError.Argon2 { fault: std.crypto.Argon2Error.TagTooShort } }
+    let params: std.crypto.Argon2Params = std.crypto.Argon2Params {
+        mem_kib: costs.mem_kib,
+        iterations: costs.iterations,
+        parallelism: costs.parallelism,
+        variant,
+    }
+    Parsed { params, salt, tag }
+}
+
+/// Hashes `password` with `salt` and `params`, returning the PHC string
+/// `$argon2<variant>$v=19$m=<mem_kib>,t=<iterations>,p=<parallelism>$<salt>$<tag>`.
+///
+/// `tag_len` defaults to 32 bytes and must be `4..=2^32 - 1`. Base64 is standard alphabet without
+/// padding. `params.variant` selects the written algorithm identifier. Fails with
+/// [[EncodedError.Argon2]] when Argon2 rejects the parameters, salt, password, or tag length, and
+/// failures leave no hash string.
+pub fn encoded(
+    password: [u8],
+    salt: [u8],
+    params: std.crypto.Argon2Params,
+    tag_len: u64 = std.crypto.ARGON2_DEFAULT_TAG_LEN,
+) -> str fails { EncodedError } {
+    let tag: Vec<u8> = std.crypto.argon2(password, salt, b"", b"", params, tag_len) catch {
+        fault => fail EncodedError.Argon2 { fault }
+    }
+    let variant: str = variant_name(params.variant)
+    let version: str = "v=19"
+    let cost_text: str = "m=${params.mem_kib},t=${params.iterations},p=${params.parallelism}"
+    let salt_text: str = std.enc.base64_str(salt, .StandardNoPad)
+    let tag_text: str = std.enc.base64_str(tag.view_of(), .StandardNoPad)
+    let parts: Vec<str> = ["", variant, version, cost_text, salt_text, tag_text]
+    std.text.join(parts, "$")
+}
+
+/// Hashes `password` with Argon2id and returns the PHC string, using `params.mem_kib`,
+/// `params.iterations`, and `params.parallelism`. Ignores `params.variant` so the algorithm
+/// identifier and the derived tag always agree (`argon2id`).
+pub fn argon2id_encoded(
+    password: [u8],
+    salt: [u8],
+    params: std.crypto.Argon2Params,
+    tag_len: u64 = std.crypto.ARGON2_DEFAULT_TAG_LEN,
+) -> str fails { EncodedError } {
+    let id: std.crypto.Argon2Params = std.crypto.Argon2Params {
+        mem_kib: params.mem_kib,
+        iterations: params.iterations,
+        parallelism: params.parallelism,
+        variant: std.crypto.Argon2Variant.Argon2id,
+    }
+    encoded(password, salt, id, tag_len)?
+}
+
+/// Checks `password` against `stored`, hashing with the algorithm, cost parameters, salt, and tag
+/// length read from the PHC string and comparing the tags in constant time.
+///
+/// `limits` caps the memory, iterations, and parallelism a stored string may request before any
+/// hashing happens. Returns `true` only for a matching password; returns `false` for a well-formed
+/// string that does not match. Fails with [[EncodedError]] when the string is malformed, uses an
+/// unsupported variant or version, exceeds `limits`, or asks for parameters Argon2 rejects, so
+/// callers can tell a corrupt/oversized stored hash apart from a wrong password.
+pub fn argon2_verify_encoded(
+    password: [u8],
+    stored: str,
+    limits: Limits = Limits {},
+) -> bool fails { EncodedError } {
+    let parsed: Parsed = parse_phc(stored)?
+    if parsed.params.mem_kib > limits.max_mem_kib { fail EncodedError.MemoryLimitExceeded }
+    if parsed.params.iterations > limits.max_iterations { fail EncodedError.IterationsLimitExceeded }
+    if parsed.params.parallelism > limits.max_parallelism { fail EncodedError.ParallelismLimitExceeded }
+    let tag_len: u64 = parsed.tag.len()
+    let expected: Vec<u8> = std.crypto.argon2(password, parsed.salt.view_of(), b"", b"", parsed.params, tag_len) catch {
+        fault => fail EncodedError.Argon2 { fault }
+    }
+    let ok: bool = std.crypto.ct_eq_fixed(expected.view_of(), parsed.tag.view_of())
+    std.crypto.Wipe.wipe_in_place(mut expected)
+    ok
+}

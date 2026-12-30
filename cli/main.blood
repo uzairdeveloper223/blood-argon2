@@ -1,0 +1,231 @@
+/// `blood-argon2` command-line tool: create and verify PHC-encoded Argon2 hashes.
+namespace blood_argon2_cli;
+
+/// Version reported by `--version` and the usage header.
+pub const VERSION: str = "0.1.0"
+
+/// Usage text for `--help` and argument errors.
+pub fn usage() -> str {
+    """
+blood-argon2 ${VERSION} — create and verify PHC-encoded Argon2 password hashes
+
+USAGE:
+  blood-argon2 hash [--m KIB] [--t N] [--p N] [--tag-len BYTES] [--salt BASE64] < password
+  blood-argon2 verify [--max-mem-kib KIB] [--max-iterations N] [--max-parallelism N] <hash> < password
+  blood-argon2 --help | --version
+
+The password is read verbatim from stdin (use printf '%s' to omit a trailing newline).
+`hash` uses Argon2id with m=65536, t=2, p=1, a 32-byte tag, and a random 16-byte salt.
+`--salt` takes unpadded standard base64 (the same alphabet written in hashes).
+`verify` exits 0 on a match, 1 on a mismatch, and 2 on a malformed or over-limit hash.
+"""
+}
+
+/// Strict decimal `u32`: one or more ASCII digits, no sign, no trailing bytes, no overflow.
+priv fn parse_arg_u32(text: str) -> Option<u32> {
+    if text.is_empty() { return .None }
+    let v: u64 = 0u64
+    for i in 0..text.len() {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        v = v * 10u64 + (b - 48u8).to_u64()
+        if v > std.u32.MAX.to_u64() { return .None }
+    }
+    .Some(v.to_u32())
+}
+
+/// Writes `text` to stdout, returning `false` when the write fails.
+priv fn emit(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Reads all of stdin verbatim as password bytes.
+priv fn read_password() -> Option<std.bytes.Bytes> needs { std.sys.Stdio } {
+    try {
+        .Some(std.sys.Stdio.read_all_bytes(std.u64.MAX)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// `hash`: parse flags, read the password from stdin, print one encoded hash line.
+priv fn hash_cmd(move args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Random } {
+    let mem_kib: u32 = 65_536u32
+    let iterations: u32 = 2u32
+    let parallelism: u32 = 1u32
+    let tag_len: u64 = std.crypto.ARGON2_DEFAULT_TAG_LEN
+    let salt_flag: Option<str> = .None
+    let i: u64 = 1u64
+    while i < args.len() {
+        let flag: str = args[i]
+        if flag != "--m" && flag != "--t" && flag != "--p" && flag != "--tag-len" && flag != "--salt" {
+            std.sys.Stdio.eprintln("unknown hash option: $flag")
+            return 2u8
+        }
+        let next: u64 = i + 1u64
+        if next >= args.len() {
+            std.sys.Stdio.eprintln("missing value for $flag")
+            return 2u8
+        }
+        if flag == "--salt" {
+            salt_flag = .Some(args[next].clone())
+            i += 2u64
+        } else {
+            let parsed: Option<u32> = parse_arg_u32(args[next])
+            let .Some(value) = parsed else {
+                std.sys.Stdio.eprintln("invalid value for $flag: ${args[next]}")
+                return 2u8
+            }
+            if flag == "--m" { mem_kib = value }
+            else if flag == "--t" { iterations = value }
+            else if flag == "--p" { parallelism = value }
+            else if value == 0u32 {
+                std.sys.Stdio.eprintln("invalid value for $flag: ${args[next]}")
+                return 2u8
+            } else { tag_len = value.to_u64() }
+            i += 2u64
+        }
+    }
+    let salt: Vec<u8> = if salt_flag is .Some(text) {
+        std.enc.base64_decode_vec(text, .StandardNoPad) catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("invalid --salt: expected unpadded standard base64")
+                return 2u8
+            }
+        }
+    } else {
+        std.sys.Random.bytes(blood_argon2.SALT_LEN) catch {
+            _ => {
+                std.sys.Stdio.eprintln("random source failed")
+                return 2u8
+            }
+        }
+    }
+    let .Some(input) = read_password() else {
+        std.sys.Stdio.eprintln("failed to read password from stdin")
+        return 2u8
+    }
+    let params: std.crypto.Argon2Params = std.crypto.Argon2Params {
+        mem_kib,
+        iterations,
+        parallelism,
+        variant: std.crypto.Argon2Variant.Argon2id,
+    }
+    let encoded: str = blood_argon2.argon2id_encoded(input.view_of(), salt.view_of(), params, tag_len) catch {
+        err => {
+            std.sys.Stdio.eprintln("hashing failed: ${std.text.show(err)}")
+            return 2u8
+        }
+    }
+    let line: str = "${encoded}\n"
+    if !emit(line) { return 1u8 }
+    0u8
+}
+
+/// `verify`: parse limits flags and the stored hash, check the stdin password.
+priv fn verify_cmd(move args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    let limits: blood_argon2.Limits = blood_argon2.Limits {}
+    let max_mem_kib: u32 = limits.max_mem_kib
+    let max_iterations: u32 = limits.max_iterations
+    let max_parallelism: u32 = limits.max_parallelism
+    let stored: Option<str> = .None
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--max-mem-kib" || arg == "--max-iterations" || arg == "--max-parallelism" {
+            let next: u64 = i + 1u64
+            if next >= args.len() {
+                std.sys.Stdio.eprintln("missing value for $arg")
+                return 2u8
+            }
+            let parsed: Option<u32> = parse_arg_u32(args[next])
+            let .Some(value) = parsed else {
+                std.sys.Stdio.eprintln("invalid value for $arg: ${args[next]}")
+                return 2u8
+            }
+            if arg == "--max-mem-kib" { max_mem_kib = value }
+            else if arg == "--max-iterations" { max_iterations = value }
+            else { max_parallelism = value }
+            i += 2u64
+        } else if arg.starts_with("--") {
+            std.sys.Stdio.eprintln("unknown verify option: $arg")
+            return 2u8
+        } else if stored.is_some() {
+            std.sys.Stdio.eprintln("verify takes exactly one stored hash")
+            return 2u8
+        } else {
+            stored = .Some(arg.clone())
+            i += 1u64
+        }
+    }
+    let .Some(stored_text) = stored else {
+        std.sys.Stdio.eprintln("verify needs a stored hash argument")
+        return 2u8
+    }
+    let .Some(input) = read_password() else {
+        std.sys.Stdio.eprintln("failed to read password from stdin")
+        return 2u8
+    }
+    let caps: blood_argon2.Limits = blood_argon2.Limits {
+        max_mem_kib,
+        max_iterations,
+        max_parallelism,
+    }
+    let matched: bool = blood_argon2.argon2_verify_encoded(input.view_of(), stored_text, caps) catch {
+        err => {
+            std.sys.Stdio.eprintln("stored hash rejected: ${std.text.show(err)}")
+            return 2u8
+        }
+    }
+    if matched {
+        if !emit("match\n") { return 1u8 }
+        0u8
+    } else {
+        if !emit("mismatch\n") { return 1u8 }
+        1u8
+    }
+}
+
+/// Parses argv and runs the chosen subcommand, returning the process exit code.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Random } {
+    let args: Vec<str> = std.os.args()
+    if args.len() == 0u64 {
+        std.sys.Stdio.eprintln(usage())
+        return 2u8
+    }
+    let command: str = args[0].clone()
+    if command == "--help" || command == "-h" || command == "help" {
+        if !emit(usage()) { return 1u8 }
+        return 0u8
+    }
+    if command == "--version" || command == "version" {
+        if !emit("blood-argon2 ${VERSION}\n") { return 1u8 }
+        return 0u8
+    }
+    if command == "hash" { return hash_cmd(move args) }
+    if command == "verify" { return verify_cmd(move args) }
+    std.sys.Stdio.eprintln("unknown command: $command\n\n${usage()}")
+    2u8
+}
+
+test "usage and version name the tool" {
+    assert usage().contains("blood-argon2 ${VERSION}")
+    assert usage().contains("blood-argon2 hash")
+    assert usage().contains("blood-argon2 verify")
+}
+
+test "argument numbers reject signs, trailing junk, and overflow" {
+    assert parse_arg_u32("0") is .Some(0u32)
+    assert parse_arg_u32("65536") is .Some(65_536u32)
+    assert parse_arg_u32("4294967295") is .Some(std.u32.MAX)
+    assert parse_arg_u32("") is .None
+    assert parse_arg_u32("-1") is .None
+    assert parse_arg_u32("+1") is .None
+    assert parse_arg_u32("12x") is .None
+    assert parse_arg_u32("4294967296") is .None
+}

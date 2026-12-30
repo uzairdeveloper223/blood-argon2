@@ -1,0 +1,6 @@
+/// PHC-encoded Argon2 password hashes, built on `std.crypto.argon2`.
+Package {
+    name: "blood_argon2"
+    version: "0.1.0"
+    caps: []
+}

@@ -1,0 +1,6 @@
+/// `blood-argon2`: PHC-encoded Argon2 password hashes for Blood.
+///
+/// The root package is the `blood_argon2` library; `cli` is the `blood-argon2` command-line tool.
+Workspace {
+    members: [".", "cli"]
+}
